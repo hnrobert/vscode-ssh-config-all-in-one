@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { commands, EventEmitter, window, workspace } from 'vscode'
 import { parseSSHConfig } from '../utils/sshConfig'
+import { ensureWatchdog } from '../utils/watchdog'
 
 /** `local` = ssh -L (listen locally, forward into the remote network). */
 export type ForwardDirection = 'local' | 'remote'
@@ -167,6 +168,17 @@ export class PortForwardManager implements Disposable {
     }
     catch { /* read-only storage: in-memory operation only */ }
 
+    // One watchdog per VS Code application, shared by every window: this
+    // constructor runs for each extension host (every window, every reload).
+    ensureWatchdog({
+      scriptPath: join(this.extensionUri.fsPath, 'media', 'sshTunnels', 'watchdog.js'),
+      tunnelsDir: this.tunnelsDir,
+      stateDir,
+      mainPid: Number(process.env.VSCODE_PID),
+      execPath: process.execPath,
+      env: process.env,
+    })
+
     this.configListener = workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('sshConfigAllInOne.portForwards')) {
         this.syncWithSettings()
@@ -179,8 +191,6 @@ export class PortForwardManager implements Disposable {
     this.syncTimer = setInterval(() => {
       this.syncFromDisk()
     }, SYNC_INTERVAL_MS)
-
-    this.spawnWatchdog()
   }
 
   get onDidChange(): Event<void> {
@@ -820,32 +830,6 @@ export class PortForwardManager implements Disposable {
       }
       catch { /* unreadable record: ignore */ }
     }
-  }
-
-  /**
-   * Detached helper that watches the VS Code main process and kills all
-   * recorded tunnels once it exits — tunnels follow the application, not the
-   * window. Needs ELECTRON_RUN_AS_NODE because process.execPath is the
-   * Electron helper binary inside VS Code.
-   */
-  private spawnWatchdog(): void {
-    const mainPid = Number(process.env.VSCODE_PID)
-    if (!Number.isInteger(mainPid) || mainPid <= 0)
-      return
-    try {
-      const watchdog = spawn(
-        process.execPath,
-        [join(this.extensionUri.fsPath, 'media', 'sshTunnels', 'watchdog.js'), this.tunnelsDir, String(mainPid)],
-        {
-          detached: true,
-          stdio: 'ignore',
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-          windowsHide: true,
-        },
-      )
-      watchdog.unref()
-    }
-    catch { /* watchdog is best-effort; tunnels would just leak on app quit */ }
   }
 }
 
