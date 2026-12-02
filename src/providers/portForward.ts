@@ -2,7 +2,7 @@ import type { Disposable, Event, OutputChannel, QuickPickItem, Uri } from 'vscod
 import type { SSHExplorerProvider } from './explorer'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -36,11 +36,11 @@ export interface ForwardViewRow extends PortForwardRule {
 interface Entry {
   status: ForwardStatus
   message: string | undefined
-  graceTimer: ReturnType<typeof setTimeout> | undefined
+  /** When the entry's current attempt began; records older than this belong to a previous attempt. */
   startedAt: number
-  /** Pid of the launcher this window spawned (until the record appears). */
+  /** Pid of the launcher this window spawned for the current attempt, if any. */
   launcherPid?: number
-  /** How the spawned launcher ended, for precise failure reporting. */
+  /** How that launcher ended, for precise failure reporting. */
   launcherExit?: string
 }
 
@@ -49,12 +49,20 @@ interface TunnelRecord {
   pid: number
   startedAt: number
   launcherPid?: number
-  /** Retry attempt the launcher is currently on (0 = first try). */
+  /** Retries spent in the current sequence (0 = first run); see STABLE_MS. */
   attempts?: number
-  /** Set by the launcher after the tunnel gave up retrying. */
+  /** Set by an extension host once the retries were exhausted. */
   dead?: boolean
   /** Set once ssh reports the connection and forward established. */
   ready?: boolean
+}
+
+/** Held by the window that is launching a retry, so several windows never relaunch the same tunnel. */
+interface RetryLock {
+  id: string
+  holder: number
+  at: number
+  attempt: number
 }
 
 /** Printed by ssh's LocalCommand once the tunnel is truly up. */
@@ -62,11 +70,20 @@ const READY_MARKER = 'ssh-tunnels:ready'
 
 const CONFIG_KEY = 'portForwards'
 const MAX_ATTEMPTS = 3
-const VERIFY_DELAY_MS = 2500
-const VERIFY_RETRY_MS = 3500
+/** A tunnel that stayed up this long earns a fresh set of retries when it drops. */
+const STABLE_MS = 60_000
+/** ssh gets this long to report the forward as up before it counts as running regardless. */
+const READY_TIMEOUT_MS = 20_000
+/** Extra syncs shortly after a launch, so the panel follows a new tunnel closely. */
+const SYNC_SOON_MS = [1500, 3000, 4500]
+/** A launch that has not produced a live record by then has failed. */
 const START_TIMEOUT_MS = 8000
 /** A slow launcher (cold helper spawn) is tolerated up to this bound. */
-const LAUNCHER_TIMEOUT_MS = 15000
+const LAUNCHER_TIMEOUT_MS = 15_000
+/** A retry lock whose holder went silent this long ago may be taken over. */
+const RETRY_LOCK_TTL_MS = 30_000
+/** Launchers never live longer than this, so a pid is only ever theirs within that window. */
+const LAUNCHER_MAX_LIFETIME_MS = 120_000
 const SYNC_INTERVAL_MS = 5000
 
 export function forwardId(rule: PortForwardRule): string {
@@ -135,21 +152,41 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** Creates `file` only if it does not exist yet; false when it already does or cannot be written. */
+function createExclusive(file: string, content: string): boolean {
+  try {
+    const fd = openSync(file, 'wx')
+    try {
+      writeFileSync(fd, content)
+    }
+    finally {
+      closeSync(fd)
+    }
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
 /**
- * Keeps persistent `ssh -N -L/-R` tunnels alive for configured port forward
- * rules, restarting crashed tunnels up to {@link MAX_ATTEMPTS} times.
+ * Keeps persistent `ssh -N -L/-R` tunnels for the configured port forward
+ * rules, reconnecting the ones whose ssh process dies.
  *
  * Tunnels follow the VS Code application process, not the window: ssh is
- * spawned detached (surviving Reload Window and window closes), every tunnel
+ * launched detached (surviving Reload Window and window closes), every tunnel
  * gets a record file in the extension's shared global storage so all windows
- * see and control the same set, and a small watchdog kills the tunnels when
- * the VS Code main process exits.
+ * see and control the same set, and one watchdog per application kills the
+ * tunnels when VS Code exits. Reconnecting is done by the extension hosts
+ * themselves — a window relaunches ssh and goes back to polling — so no
+ * helper process stays alive next to a running tunnel.
  */
 export class PortForwardManager implements Disposable {
   private readonly entries = new Map<string, Entry>()
   private readonly _onDidChange = new EventEmitter<void>()
   private readonly configListener: Disposable
   private readonly syncTimer: ReturnType<typeof setInterval>
+  private readonly syncSoon = new Set<ReturnType<typeof setTimeout>>()
   private readonly channel: OutputChannel = window.createOutputChannel('SSH Tunnels')
   private readonly tunnelsDir: string
   private readonly logsDir: string
@@ -225,9 +262,6 @@ export class PortForwardManager implements Disposable {
     const rule = this.findRule(id)
     if (!rule)
       return
-    const previous = this.entries.get(id)
-    if (previous?.graceTimer)
-      clearTimeout(previous.graceTimer)
     this.killRecorded(id)
 
     let args: string[]
@@ -236,122 +270,20 @@ export class PortForwardManager implements Disposable {
     }
     catch (err) {
       const message = `Failed to resolve SSH arguments: ${errorMessage(err)}`
-      this.entries.set(id, { status: 'error', message, graceTimer: undefined, startedAt: Date.now() })
+      this.entries.set(id, { status: 'error', message, startedAt: Date.now() })
       this.log(`error ${id}: ${message}`)
       this._onDidChange.fire()
       return
     }
 
-    const entry: Entry = { status: 'starting', message: undefined, graceTimer: undefined, startedAt: Date.now() }
+    const entry: Entry = { status: 'starting', message: undefined, startedAt: Date.now() }
     this.entries.set(id, entry)
-    try {
-      // The launcher daemonizes ssh (double detach) so the tunnel escapes
-      // the extension host's process tree — VS Code kills that tree on
-      // Reload Window — and owns retries + the on-disk record. Its stderr
-      // is captured into the tunnel log so a launcher crash is diagnosable.
-      let launcherStderr: number | 'ignore' = 'ignore'
-      try {
-        launcherStderr = openSync(this.logPath(id), 'a')
-      }
-      catch { /* log unavailable */ }
-      const launcher = spawn(
-        process.execPath,
-        [
-          join(this.extensionUri.fsPath, 'media', 'sshTunnels', 'launcher.js'),
-          this.tunnelsDir,
-          this.safeName(id),
-          id,
-          this.logPath(id),
-          ...args,
-        ],
-        {
-          detached: true,
-          stdio: ['ignore', 'ignore', launcherStderr],
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-          windowsHide: true,
-        },
-      )
-      if (typeof launcherStderr === 'number')
-        closeSync(launcherStderr)
-      launcher.unref()
-      if (launcher.pid)
-        entry.launcherPid = launcher.pid
-      launcher.on('error', (err) => {
-        entry.launcherExit = `spawn error: ${err.message}`
-      })
-      launcher.on('exit', (code, signal) => {
-        if (!entry.launcherExit)
-          entry.launcherExit = `exited code=${code ?? 'none'}${signal ? ` signal=${signal}` : ''}`
-      })
-    }
-    catch (err) {
-      entry.status = 'error'
-      entry.message = `Failed to spawn tunnel launcher: ${errorMessage(err)}`
-      this.log(`error ${id}: ${entry.message}`)
-      this._onDidChange.fire()
-      this.notifyFailure(id, entry.message)
-      return
-    }
-
     this.log(`start ${id}: ssh ${args.join(' ')}`)
-
-    // Verify the forward after start: check stderr for complaints about OUR
-    // forward (ssh runs without ExitOnForwardFailure, see buildArgs) and
-    // confirm a live tunnel record exists. A second, final check keeps a
-    // slow launcher from being declared dead too early; a legitimate retry
-    // (launcher alive) is never failed here.
-    const check = (final: boolean) => {
-      entry.graceTimer = undefined
-      if (this.entries.get(id) !== entry)
-        return
-      const detail = this.forwardFailureDetail(rule, this.readTail(id))
-      if (detail) {
-        this.log(`error ${id}: ${detail}`)
-        this.killRecorded(id)
-        this.entries.delete(id)
-        this._onDidChange.fire()
-        this.notifyFailure(id, detail)
-        return
-      }
-      const record = this.readRecord(id)
-      if (record && pidAlive(record.pid)) {
-        if (!record.ready && !final) {
-          // Still connecting — hold 'starting' until the ready marker lands.
-          entry.graceTimer = setTimeout(check, VERIFY_RETRY_MS, true)
-          return
-        }
-        if (rule.direction === 'local')
-          void this.probeDestination(id, entry)
-        entry.status = 'running'
-        entry.message = undefined
-        this._onDidChange.fire()
-        return
-      }
-      if (!final) {
-        entry.graceTimer = setTimeout(check, VERIFY_RETRY_MS, true)
-        return
-      }
-      // A live launcher means the tunnel is still being set up (cold helper
-      // spawn) or retried — never declare it dead from this check alone.
-      const launcherAlive = (entry.launcherPid != null && pidAlive(entry.launcherPid))
-        || (record != null && pidAlive(record.launcherPid ?? -1))
-      if (!launcherAlive) {
-        const message = this.tunnelFailureDetail(id, entry, record)
-        this.log(`error ${id}: ${message}`)
-        this.killRecorded(id)
-        this.entries.delete(id)
-        this._onDidChange.fire()
-        this.notifyFailure(id, message)
-      }
-    }
-    entry.graceTimer = setTimeout(check, VERIFY_DELAY_MS, false)
+    this.launch(id, entry, args, 0)
     this._onDidChange.fire()
   }
 
   stop(id: string): void {
-    const entry = this.entries.get(id)
-    if (entry?.graceTimer)
-      clearTimeout(entry.graceTimer)
     this.killRecorded(id)
     this.entries.delete(id)
     this.log(`stop ${id}`)
@@ -426,10 +358,9 @@ export class PortForwardManager implements Disposable {
    */
   dispose(): void {
     clearInterval(this.syncTimer)
-    for (const entry of this.entries.values()) {
-      if (entry.graceTimer)
-        clearTimeout(entry.graceTimer)
-    }
+    for (const timer of this.syncSoon)
+      clearTimeout(timer)
+    this.syncSoon.clear()
     this.configListener.dispose()
     this.channel.dispose()
     this._onDidChange.dispose()
@@ -438,6 +369,104 @@ export class PortForwardManager implements Disposable {
   /** Everything lands in the "SSH Tunnels" output channel so failures are diagnosable. */
   private log(message: string): void {
     this.channel.appendLine(`[${new Date().toLocaleTimeString()}] ${message}`)
+  }
+
+  /**
+   * Spawns the launcher for one attempt. The launcher daemonizes ssh (double
+   * detach) so the tunnel escapes the extension host's process tree — VS Code
+   * kills that tree on Reload Window — writes the tunnel record, stamps it
+   * once the forward is up and exits. Its stderr is captured into the tunnel
+   * log so a launcher crash is diagnosable.
+   */
+  private launch(id: string, entry: Entry, args: string[], attempts: number): void {
+    this.scheduleSyncSoon()
+    try {
+      let stderr: number | 'ignore' = 'ignore'
+      try {
+        stderr = openSync(this.logPath(id), 'a')
+      }
+      catch { /* log unavailable */ }
+      const launcher = spawn(
+        process.execPath,
+        [
+          join(this.extensionUri.fsPath, 'media', 'sshTunnels', 'launcher.js'),
+          this.tunnelsDir,
+          this.safeName(id),
+          id,
+          this.logPath(id),
+          String(attempts),
+          ...args,
+        ],
+        {
+          detached: true,
+          stdio: ['ignore', 'ignore', stderr],
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+          windowsHide: true,
+        },
+      )
+      if (typeof stderr === 'number')
+        closeSync(stderr)
+      launcher.unref()
+      if (launcher.pid)
+        entry.launcherPid = launcher.pid
+      launcher.on('error', (err) => {
+        entry.launcherExit = `spawn error: ${err.message}`
+      })
+      launcher.on('exit', (code, signal) => {
+        if (!entry.launcherExit)
+          entry.launcherExit = `exited code=${code ?? 'none'}${signal ? ` signal=${signal}` : ''}`
+      })
+    }
+    catch (err) {
+      this.failLaunch(id, entry, `Failed to spawn tunnel launcher: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * A launch of this window never delivered a live record: the launcher or
+   * ssh died before writing one (broken install, spawn failure, storage
+   * error). A first launch is reported as failed at once. A retry just moves
+   * on to the next attempt, so a launcher that cannot start runs out of
+   * retries instead of looping — and only the final give-up is notified.
+   */
+  private launchFailed(id: string, detail: string): boolean {
+    this.log(`error ${id}: ${detail}`)
+    this.entries.delete(id)
+    this.releaseRetryLock(id)
+    const record = this.readRecord(id)
+    const rule = this.findRule(id)
+    if (record && rule)
+      return this.reconnect(id, rule, record)
+    this.entries.set(id, { status: 'error', message: detail, startedAt: Date.now() })
+    this.notifyFailure(id, detail)
+    return true
+  }
+
+  private failLaunch(id: string, entry: Entry, message: string): void {
+    if (this.entries.get(id) !== entry)
+      return
+    if (this.launchFailed(id, message))
+      this._onDidChange.fire()
+  }
+
+  /** The launcher of the current attempt never delivered a tunnel. */
+  private launchFailureDetail(id: string, entry: Entry): string {
+    const diag = this.diagnosticLine(id)
+    if (entry.launcherPid != null && pidAlive(entry.launcherPid))
+      return `launcher is running but the tunnel never came up${diag ? ` (last: ${diag})` : ''}`
+    const exit = entry.launcherExit ? ` (${entry.launcherExit})` : ''
+    return `tunnel did not start — the launcher exited early${exit}${diag ? `: ${diag}` : ' with no output'}`
+  }
+
+  /** Extra syncs after a launch, so the panel follows a new or reconnected tunnel closely. */
+  private scheduleSyncSoon(): void {
+    for (const delay of SYNC_SOON_MS) {
+      const timer = setTimeout(() => {
+        this.syncSoon.delete(timer)
+        this.syncFromDisk()
+      }, delay)
+      this.syncSoon.add(timer)
+    }
   }
 
   /**
@@ -464,10 +493,6 @@ export class PortForwardManager implements Disposable {
     return bind + lines[idx].trim()
   }
 
-  /**
-   * Builds a complete, single-line reason for a failed start: record state,
-   * launcher liveness and the first meaningful ssh stderr line.
-   */
   /** The most informative log line: an ssh error if present, else the launcher's last note. */
   private diagnosticLine(id: string): string {
     const lines = this.readTail(id).split('\n').map(l => l.trim()).filter(l => l.length > 0)
@@ -508,26 +533,12 @@ export class PortForwardManager implements Disposable {
         return
       entry.status = 'error'
       entry.message = line.trim()
+      // The record predates this failure, so it must not read as a late launch (see syncFromDisk).
+      entry.startedAt = Date.now()
       this.log(`error ${id}: destination unreachable — ${line.trim()}`)
       this._onDidChange.fire()
       this.notifyFailure(id, `destination unreachable (${line.trim()})`)
     }, 400)
-  }
-
-  private tunnelFailureDetail(id: string, entry: Entry, record: TunnelRecord | undefined): string {
-    const diag = this.diagnosticLine(id)
-    const suffix = diag ? `: ${diag}` : ' with no output'
-    if (!record) {
-      const launcherAlive = entry.launcherPid != null && pidAlive(entry.launcherPid)
-      if (launcherAlive)
-        return `launcher is running but the tunnel never came up${diag ? ` (last: ${diag})` : ''}`
-      const exit = entry.launcherExit ? ` (${entry.launcherExit})` : ''
-      return `tunnel did not start — the launcher exited early${exit}${suffix}`
-    }
-    if (record.dead)
-      return `gave up after ${MAX_ATTEMPTS} attempts${suffix}`
-    const launcherState = pidAlive(record.launcherPid ?? -1) ? 'launcher alive' : 'launcher exited'
-    return `ssh exited before the tunnel came up (${launcherState}, record pid ${record.pid})${suffix}`
   }
 
   /** Surfaces a tunnel failure as a bottom-right notification. */
@@ -548,6 +559,10 @@ export class PortForwardManager implements Disposable {
 
   private recordPath(id: string): string {
     return join(this.tunnelsDir, `${this.safeName(id)}.json`)
+  }
+
+  private lockPath(id: string): string {
+    return join(this.tunnelsDir, `${this.safeName(id)}.retry`)
   }
 
   private logPath(id: string): string {
@@ -572,14 +587,65 @@ export class PortForwardManager implements Disposable {
     }
   }
 
+  private readRetryLock(id: string): RetryLock | undefined {
+    try {
+      return JSON.parse(readFileSync(this.lockPath(id), 'utf8')) as RetryLock
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  /** A retry lock is pending while its window is alive and inside the take-over window. */
+  private isRetryPending(lock: RetryLock | undefined): lock is RetryLock {
+    return !!lock && pidAlive(lock.holder) && Date.now() - lock.at < RETRY_LOCK_TTL_MS
+  }
+
+  /**
+   * Takes the retry lock for `id`. Windows that notice the same crash on the
+   * same tick race for an exclusive create: one launches the retry, the rest
+   * wait. A lock that is left over (its window gone, or silent for too long)
+   * is taken over through an atomic rename, so only one window replaces it.
+   */
+  private claimRetry(id: string, attempt: number): boolean {
+    const path = this.lockPath(id)
+    const claim = JSON.stringify({ id, holder: process.pid, at: Date.now(), attempt })
+    if (createExclusive(path, claim))
+      return true
+    try {
+      renameSync(path, `${path}.${process.pid}.stale`)
+      rmSync(`${path}.${process.pid}.stale`, { force: true })
+    }
+    catch { /* another window just took the stale lock over */ }
+    return createExclusive(path, claim)
+  }
+
+  private releaseRetryLock(id: string): void {
+    rmSync(this.lockPath(id), { force: true })
+  }
+
+  /**
+   * Drops the retry lock once the launcher it waits for has written its
+   * record. A lock newer than the record is still waiting and is kept — a
+   * window reading a record from just before another window's claim must not
+   * release that claim.
+   */
+  private releaseSatisfiedRetryLock(id: string, record: TunnelRecord): void {
+    const lock = this.readRetryLock(id)
+    if (lock && record.startedAt >= lock.at)
+      this.releaseRetryLock(id)
+  }
+
   /** Kills the recorded processes for `id` (possibly owned by another window) and drops the record. */
   private killRecorded(id: string): void {
+    // A retry in flight must not bring the tunnel back after it is stopped.
+    this.releaseRetryLock(id)
     const record = this.readRecord(id)
     if (!record)
       return
-    // Kill the launcher first so a pending retry cannot respawn the tunnel
-    // after we kill the current ssh (which would leave an untracked orphan).
-    if (record.launcherPid && pidAlive(record.launcherPid)) {
+    // The launcher only exists for the first moments of a tunnel. Later on
+    // its pid may have been reused by an unrelated process, which must not be signalled.
+    if (record.launcherPid && Date.now() - record.startedAt < LAUNCHER_MAX_LIFETIME_MS && pidAlive(record.launcherPid)) {
       try {
         process.kill(record.launcherPid)
       }
@@ -665,7 +731,7 @@ export class PortForwardManager implements Disposable {
   /**
    * Reconciles in-memory state with the on-disk tunnel records: adopt tunnels
    * started by other windows (or by a previous session before a reload),
-   * notice tunnels stopped elsewhere, and clean up dead records.
+   * verify their forward, and reconnect the ones that crashed.
    */
   private syncFromDisk(): void {
     let changed = false
@@ -691,119 +757,189 @@ export class PortForwardManager implements Disposable {
       if (!id)
         continue
 
-      // The launcher gave up retrying — surface the error until acted on.
-      if (record.dead) {
-        const entry = this.entries.get(id)
-        if (!entry || entry.status !== 'error') {
-          const message = this.diagnosticLine(id) || 'ssh exited after repeated failures'
-          this.entries.set(id, {
-            status: 'error',
-            message,
-            graceTimer: undefined,
-            startedAt: Date.now(),
-          })
-          this.log(`error ${id}: ${message}`)
-          changed = true
-          this.notifyFailure(id, message)
-        }
+      // No rule, no tunnel: covers a rule removed while its tunnel was being reconnected.
+      const rule = this.findRule(id)
+      if (!rule) {
+        this.killRecorded(id)
         continue
       }
 
-      // Between launcher retries: ssh is down, the launcher is about to
-      // respawn it. A LIVE ssh pid always wins over the retry flag — a
-      // respawned tunnel is up regardless of when the launcher resets the
-      // attempts marker.
-      if ((record.attempts ?? 0) > 0 && !pidAlive(record.pid)) {
-        if (pidAlive(record.launcherPid ?? -1)) {
-          const message = `ssh exited; retrying (${record.attempts}/${MAX_ATTEMPTS})`
-          const entry = this.entries.get(id)
-          if (!entry || entry.status !== 'starting' || entry.message !== message) {
-            this.entries.set(id, { status: 'starting', message, graceTimer: undefined, startedAt: Date.now() })
-            this.log(`retry ${id}: ${message}`)
-            changed = true
-          }
-          continue
-        }
-        // Launcher died (e.g. host teardown) before respawning — treat as stopped.
-        rmSync(join(this.tunnelsDir, file), { force: true })
-        if (this.entries.delete(id)) {
+      // The launcher a retry was waiting for has delivered: that retry is no longer pending.
+      this.releaseSatisfiedRetryLock(id, record)
+
+      // Out of retries: every window shows the tunnel as failed until the user restarts or removes it.
+      if (record.dead) {
+        const message = `gave up after ${MAX_ATTEMPTS} retries: ${this.diagnosticLine(id) || 'ssh exited'}`
+        if (this.showError(id, message))
           changed = true
-          this.notifyFailure(id, 'ssh exited before the tunnel could be re-established')
-        }
         continue
       }
 
       if (!pidAlive(record.pid)) {
-        rmSync(join(this.tunnelsDir, file), { force: true })
-        if (this.entries.delete(id))
-          changed = true
+        // Stopping a tunnel removes its record first, so a record without a
+        // live ssh means the tunnel crashed.
+        changed = this.reconnect(id, rule, record) || changed
         continue
       }
 
-      const entry = this.entries.get(id)
-      if (!entry) {
-        // Started by another window or by the session before a reload.
-        // ssh stays alive when its forward fails (no ExitOnForwardFailure),
-        // so verify the forward actually established — otherwise a reloaded
-        // window would adopt a broken tunnel as healthy.
-        const rule = this.findRule(id)
-        const failure = rule ? this.forwardFailureDetail(rule, this.readTail(id)) : undefined
-        if (failure) {
-          this.log(`error ${id}: ${failure}`)
-          this.killRecorded(id)
-          this.entries.set(id, { status: 'error', message: failure, graceTimer: undefined, startedAt: Date.now() })
-          changed = true
-          this.notifyFailure(id, failure)
-          continue
-        }
-        this.entries.set(id, { status: 'running', message: undefined, graceTimer: undefined, startedAt: Date.now() })
-        this.log(`adopt ${id} (pid ${record.pid})`)
-        changed = true
-      }
-      else if (entry.status === 'starting' || entry.status === 'running') {
-        // Keep verifying: a tunnel adopted in the window before its forward
-        // failure landed in the log (ssh's LocalCommand fires early) would
-        // otherwise stay green forever.
-        const rule = this.findRule(id)
-        const failure = rule ? this.forwardFailureDetail(rule, this.readTail(id)) : undefined
-        if (failure) {
-          const didKill = this.readRecord(id) != null
-          this.log(`error ${id}: ${failure}`)
-          this.killRecorded(id)
-          entry.status = 'error'
-          entry.message = failure
-          changed = true
-          if (didKill)
-            this.notifyFailure(id, failure)
-        }
-        else if (entry.status === 'starting') {
-          entry.status = 'running'
-          entry.message = undefined
-          changed = true
-        }
-      }
+      changed = this.assess(id, rule, record) || changed
     }
 
-    // A 'starting' entry whose record never appeared means the launcher or
-    // ssh died before writing anything (spawn failure, storage error) —
-    // fail loudly instead of sitting in 'starting' forever. A slow-but-live
-    // launcher is tolerated up to LAUNCHER_TIMEOUT_MS.
+    // A retry lock without a record belongs to a tunnel that was stopped meanwhile.
+    for (const file of files) {
+      if (!file.endsWith('.retry'))
+        continue
+      const path = join(this.tunnelsDir, file)
+      let lock: RetryLock | undefined
+      try {
+        lock = JSON.parse(readFileSync(path, 'utf8')) as RetryLock
+      }
+      catch { /* unreadable lock: dropped below */ }
+      if (!lock?.id || !this.readRecord(lock.id))
+        rmSync(path, { force: true })
+    }
+
+    // A launch this window made that never delivered a live record has failed:
+    // the launcher or ssh died before writing anything (spawn failure, storage
+    // error). Fail loudly instead of sitting in 'starting' forever; a slow but
+    // live launcher is tolerated up to LAUNCHER_TIMEOUT_MS.
     for (const [id, entry] of [...this.entries]) {
-      if (entry.status !== 'starting' || this.readRecord(id))
+      if (entry.status !== 'starting' || entry.launcherPid == null)
+        continue
+      const record = this.readRecord(id)
+      const delivered = !!record && record.startedAt >= entry.startedAt && pidAlive(record.pid)
+      if (delivered)
         continue
       const age = Date.now() - entry.startedAt
-      const launcherAlive = entry.launcherPid != null && pidAlive(entry.launcherPid)
-      if (age > START_TIMEOUT_MS && (!launcherAlive || age > LAUNCHER_TIMEOUT_MS)) {
-        const message = this.tunnelFailureDetail(id, entry, undefined)
-        this.entries.delete(id)
-        this.log(`error ${id}: ${message}`)
-        this.notifyFailure(id, message)
-        changed = true
-      }
+      if (age > START_TIMEOUT_MS && (!pidAlive(entry.launcherPid) || age > LAUNCHER_TIMEOUT_MS))
+        changed = this.launchFailed(id, this.launchFailureDetail(id, entry)) || changed
     }
 
     if (changed)
       this._onDidChange.fire()
+  }
+
+  /** Shows `message` as the tunnel's error; returns whether anything changed. */
+  private showError(id: string, message: string): boolean {
+    const entry = this.entries.get(id)
+    if (entry && entry.status === 'error' && entry.message === message)
+      return false
+    this.entries.set(id, { status: 'error', message, startedAt: Date.now() })
+    this.log(`error ${id}: ${message}`)
+    return true
+  }
+
+  private showReconnecting(id: string, attempt: number): boolean {
+    const message = `reconnecting (${attempt}/${MAX_ATTEMPTS})…`
+    const entry = this.entries.get(id)
+    if (entry && entry.status === 'starting' && entry.message === message)
+      return false
+    this.entries.set(id, { status: 'starting', message, startedAt: Date.now() })
+    return true
+  }
+
+  /**
+   * ssh is gone but the tunnel was not stopped, so it crashed: reconnect it.
+   * Any open window can do this, which is why the retry count lives in the
+   * shared record and the lock decides which window launches — and why no
+   * process of its own is needed. Returns whether anything changed.
+   */
+  private reconnect(id: string, rule: PortForwardRule, record: TunnelRecord): boolean {
+    const pending = this.readRetryLock(id)
+    if (this.isRetryPending(pending))
+      return this.showReconnecting(id, pending.attempt)
+
+    // A tunnel that stayed up for a while starts over instead of running out of retries.
+    const attempts = Date.now() - record.startedAt >= STABLE_MS ? 1 : (record.attempts ?? 0) + 1
+    if (attempts > MAX_ATTEMPTS) {
+      const message = `gave up after ${MAX_ATTEMPTS} retries: ${this.diagnosticLine(id) || 'ssh exited'}`
+      // Exactly one window marks the shared record and notifies; the rest pick it up on their next sync.
+      if (this.claimRetry(id, attempts)) {
+        try {
+          writeFileSync(this.recordPath(id), JSON.stringify({ ...record, pid: 0, dead: true }))
+        }
+        catch { /* storage unavailable: this window still shows the error */ }
+        this.releaseRetryLock(id)
+        this.notifyFailure(id, message)
+      }
+      return this.showError(id, message)
+    }
+
+    if (!this.claimRetry(id, attempts))
+      return this.showReconnecting(id, attempts)
+
+    const entry: Entry = {
+      status: 'starting',
+      message: `reconnecting (${attempts}/${MAX_ATTEMPTS})…`,
+      startedAt: Date.now(),
+    }
+    this.entries.set(id, entry)
+    // Charge the attempt up front, so a retry whose launcher never writes a record still counts.
+    try {
+      writeFileSync(this.recordPath(id), JSON.stringify({ ...record, attempts }))
+    }
+    catch { /* the launcher writes the authoritative record anyway */ }
+    this.log(`retry ${id}: ssh exited (${this.diagnosticLine(id) || 'no output'}); reconnecting (${attempts}/${MAX_ATTEMPTS})`)
+    void this.launchRetry(id, rule, entry, attempts)
+    return true
+  }
+
+  private async launchRetry(id: string, rule: PortForwardRule, entry: Entry, attempts: number): Promise<void> {
+    let args: string[]
+    try {
+      args = await this.buildArgs(rule)
+    }
+    catch (err) {
+      this.failLaunch(id, entry, `Failed to resolve SSH arguments: ${errorMessage(err)}`)
+      return
+    }
+    if (this.entries.get(id) !== entry)
+      return
+    this.launch(id, entry, args, attempts)
+    this._onDidChange.fire()
+  }
+
+  /**
+   * ssh is alive: make sure this window's view of the tunnel is right.
+   * Returns whether anything changed.
+   */
+  private assess(id: string, rule: PortForwardRule, record: TunnelRecord): boolean {
+    // ssh stays alive when its forward fails to bind (no ExitOnForwardFailure),
+    // so a tunnel that looks healthy may be a broken one. Found in the log, it
+    // is killed and shown as failed — by whichever window gets there first.
+    const failure = this.forwardFailureDetail(rule, this.readTail(id))
+    if (failure) {
+      const didKill = this.readRecord(id) != null
+      this.killRecorded(id)
+      this.showError(id, failure)
+      if (didKill)
+        this.notifyFailure(id, failure)
+      return true
+    }
+
+    const entry = this.entries.get(id)
+    const settled = record.ready || Date.now() - record.startedAt >= READY_TIMEOUT_MS
+    if (!entry) {
+      // Started by another window or by the session before a reload.
+      this.entries.set(id, { status: settled ? 'running' : 'starting', message: undefined, startedAt: Date.now() })
+      this.log(`adopt ${id} (pid ${record.pid})`)
+      return true
+    }
+    // A record newer than the entry is the result of the entry's own launch — or
+    // of a launch this window had already given up waiting for.
+    const freshLaunch = record.startedAt >= entry.startedAt
+    if (entry.status === 'error') {
+      if (!freshLaunch || !settled)
+        return false
+    }
+    else if (entry.status !== 'starting' || !settled) {
+      return false
+    }
+    entry.status = 'running'
+    entry.message = undefined
+    if (rule.direction === 'local')
+      void this.probeDestination(id, entry)
+    return true
   }
 
   /** Stops tunnels whose rule disappeared from the shared settings. */

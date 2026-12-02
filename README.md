@@ -29,6 +29,7 @@
   - Columns for direction, host, and the two sides of the tunnel — **Listen** (the port to listen on; ssh binds loopback) and **Destination** (full `host:port`, resolved on the other machine) — all editable in place, and a running tunnel restarts automatically with the new arguments
   - Per-row start/stop, open-in-browser, and remove; the header offers a host filter (auto-follows the window's current SSH remote), direction/status filter buttons, and a free-text search over host, address, and port
   - Tunnels follow the VS Code application, not a window: they keep running across `Reload Window` and window closes, all windows see and control the same set of tunnels, and they are cleaned up when VS Code quits
+  - A tunnel whose ssh process dies (network drop, remote reboot) is reconnected automatically — up to 3 times in a row, then it is shown as failed. Reconnecting is done by whichever VS Code window is open, so no helper process stays alive next to a running tunnel; with every window closed a dead tunnel waits until one is opened again
 - **SSH Config Auto-Detection**: Files whose name contains "config" are automatically detected as SSH Config when their content matches SSH Config patterns (e.g. `Host`, `HostName`, `IdentityFile` directives). Can be disabled via `sshConfigAllInOne.detection.enabled`.
 - **Fuzzy Host Search**: The search command supports relevance-ranked matching with extended syntax:
 

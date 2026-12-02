@@ -102,6 +102,16 @@
       case 'running':
         return { cls: 'ok', text: 'Running' }
       case 'starting':
+        // A reconnecting tunnel says so ("reconnecting (1/3)…"); a plain
+        // launch has no message.
+        if (row.message)
+          return {
+            cls: 'pending',
+            text:
+              row.message.length > 20
+                ? `${row.message.slice(0, 19)}…`
+                : row.message,
+          }
         return { cls: 'pending', text: 'Starting…' }
       case 'error': {
         let first = (row.message || '').split('\n')[0] || 'Error'
