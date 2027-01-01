@@ -1,3 +1,4 @@
+import type { ExecException } from 'node:child_process'
 import type { Disposable, ExtensionContext } from 'vscode'
 import type { SSHConfigFileItem } from './models/SSHConfigFileItem'
 import type { SSHHostItem } from './models/SSHHostItem'
@@ -465,15 +466,7 @@ export function activate(context: ExtensionContext) {
           () => testSSHConnection(hostName),
         )
 
-        if (result === 'success') {
-          window.showInformationMessage(`Connection to ${hostName} succeeded.`)
-        }
-        else if (result === 'timeout') {
-          window.showWarningMessage(`Connection to ${hostName} timed out after 5s.`)
-        }
-        else {
-          window.showErrorMessage(`Connection to ${hostName} failed: ${result}`)
-        }
+        showTestResult(hostName, result)
       },
     ),
   )
@@ -724,15 +717,61 @@ function parseSSHInput(input: string): ParsedSSH {
   }
 }
 
-async function testSSHConnection(hostName: string): Promise<string> {
+type TestResult =
+  | { kind: 'success' }
+  /** The host is reachable and would ask for a password, but our public key is not installed there. */
+  | { kind: 'password' }
+  | { kind: 'timeout' }
+  | { kind: 'failed', reason: string }
+
+/** Reports the outcome of Test Connection in a notification. */
+export function showTestResult(hostName: string, result: TestResult): void {
+  if (result.kind === 'success') {
+    window.showInformationMessage(`Connection to ${hostName} succeeded.`)
+    return
+  }
+  if (result.kind === 'password') {
+    // An info notification on purpose, not a warning or error: the host is
+    // reachable and healthy, only the key is missing — a hint, not a failure.
+    window.showInformationMessage(
+      `${hostName} is reachable, but it does not accept your public key: logging in would need a password. Use "Send Public Key…" to install your key on it.`,
+    )
+    return
+  }
+  if (result.kind === 'timeout') {
+    window.showWarningMessage(`Connection to ${hostName} timed out after 5s.`)
+    return
+  }
+  window.showErrorMessage(`Connection to ${hostName} failed: ${result.reason}`)
+}
+
+/** Turns what the probe's ssh exited with into a TestResult. */
+export function classifyTestFailure(error: ExecException | null, stderr: string): TestResult {
+  if (!error)
+    return { kind: 'success' }
+  if (error.killed)
+    return { kind: 'timeout' }
+  if (typeof error.code === 'number' && error.code !== 255)
+    return { kind: 'success' }
+  // BatchMode never prompts: when our key is not accepted, ssh only lists the
+  // methods the server would have allowed. A password (or keyboard-interactive)
+  // among them means the host is reachable and would have asked for a password.
+  const methods = /Permission denied \(([^)]*)\)/.exec(stderr)?.[1].split(',') ?? []
+  if (methods.some(m => /^(?:password|keyboard-interactive)$/.test(m.trim())))
+    return { kind: 'password' }
+  const lines = error.message.split('\n').filter(l => !l.includes('WARNING:'))
+  return { kind: 'failed', reason: lines[0]?.trim() || 'connection refused' }
+}
+
+export async function testSSHConnection(hostName: string): Promise<TestResult> {
   const { exec } = await import('node:child_process')
 
   const timeoutMs = 5000
 
-  return new Promise<string>((resolve) => {
+  return new Promise<TestResult>((resolve) => {
     const timer = setTimeout(() => {
       child.kill()
-      resolve('timeout')
+      resolve({ kind: 'timeout' })
     }, timeoutMs)
 
     let child: import('node:child_process').ChildProcess
@@ -740,27 +779,15 @@ async function testSSHConnection(hostName: string): Promise<string> {
       child = exec(
         `ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "${hostName}" exit 0`,
         { timeout: timeoutMs },
-        (error, _stdout, _stderr) => {
+        (error, _stdout, stderr) => {
           clearTimeout(timer)
-          if (!error) {
-            resolve('success')
-          }
-          else if (error.killed) {
-            resolve('timeout')
-          }
-          else if (typeof error.code === 'number' && error.code !== 255) {
-            resolve('success')
-          }
-          else {
-            const lines = error.message.split('\n').filter(l => !l.includes('WARNING:'))
-            resolve(lines[0]?.trim() || 'connection refused')
-          }
+          resolve(classifyTestFailure(error, stderr))
         },
       )
     }
     catch {
       clearTimeout(timer)
-      resolve('failed to spawn ssh')
+      resolve({ kind: 'failed', reason: 'failed to spawn ssh' })
     }
   })
 }
